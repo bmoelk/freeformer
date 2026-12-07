@@ -8,10 +8,19 @@
 import { Hono } from 'hono';
 import { html } from 'hono/html';
 import type { AuthenticatedUser } from '../auth';
-import { getSubmissions, getSubmission, type StoredSubmission } from '../storage';
+import {
+  getSubmissions,
+  getSubmission,
+  updateSubmissionMetadata,
+  deleteSubmission,
+  getSubmissionStats,
+  listDistinctSitesAndForms,
+  type StoredSubmission,
+} from '../storage';
 import { isFieldProtected } from '../templates';
-import { resolveSiteEnv } from '../index';
-import { generateAndSendSpamDigest } from '../spam/digest';
+import { resolveSiteEnv, resolveSiteEmailConfig } from '../index';
+import { runPerSiteWeeklyDigests } from '../spam/digest';
+import { sendEmailNotification } from '../email';
 import { createLogger } from '../logger';
 
 type AdminBindings = {
@@ -150,6 +159,51 @@ function adminLayout(title: string, user: AuthenticatedUser, content: any) {
       color: #cbd5e1;
     }
     .btn-secondary:hover { background: #475569; }
+    .btn-success { background: #059669; color: #fff; }
+    .btn-success:hover { background: #047857; }
+    .btn-danger { background: #dc2626; color: #fff; }
+    .btn-danger:hover { background: #b91c1c; }
+    .kpi-grid {
+      display: grid;
+      grid-template-columns: repeat(4, 1fr);
+      gap: 14px;
+      margin-bottom: 20px;
+    }
+    @media (max-width: 768px) {
+      .kpi-grid { grid-template-columns: repeat(2, 1fr); }
+    }
+    .kpi-card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: 10px;
+      padding: 16px 18px;
+    }
+    .kpi-label {
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+      color: var(--text-muted);
+      font-weight: 600;
+    }
+    .kpi-value {
+      font-size: 26px;
+      font-weight: 700;
+      margin-top: 4px;
+    }
+    .notice {
+      background: #064e3b;
+      border: 1px solid #059669;
+      color: #d1fae5;
+      padding: 12px 16px;
+      border-radius: 8px;
+      margin-bottom: 16px;
+      font-size: 14px;
+    }
+    .notice-warn {
+      background: #78350f;
+      border: 1px solid #d97706;
+      color: #fef3c7;
+    }
     table {
       width: 100%;
       border-collapse: collapse;
@@ -229,28 +283,84 @@ adminApp.get('/', async (c) => {
   const siteId = c.req.query('siteId') || '';
   const formId = c.req.query('formId') || '';
   const filter = (c.req.query('filter') || 'all') as 'all' | 'clean' | 'spam';
+  const notice = c.req.query('notice') || '';
   const limit = parseInt(c.req.query('limit') || '50', 10);
   const offset = parseInt(c.req.query('offset') || '0', 10);
 
   const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
-  const submissions = await getSubmissions(
-    storageEngine === 'kv' ? c.env.KV : undefined,
-    storageEngine === 'd1' ? c.env.DB : undefined,
-    formId,
-    siteId,
-    limit,
-    offset,
-    filter
-  );
+  const activeKv = storageEngine === 'kv' ? c.env.KV : undefined;
+  const activeDb = storageEngine === 'd1' ? c.env.DB : undefined;
+
+  const [submissions, stats, facets] = await Promise.all([
+    getSubmissions(activeKv, activeDb, formId, siteId, limit, offset, filter),
+    getSubmissionStats(activeKv, activeDb, siteId || undefined),
+    listDistinctSitesAndForms(activeKv, activeDb),
+  ]);
+
+  const sys1popActive = !!(c.env.SYS1POP || Object.keys(c.env).some((k) => k === 'SYS1POP' || k.startsWith('SYS1POP_')));
+  const exportQuery = `siteId=${encodeURIComponent(siteId)}&formId=${encodeURIComponent(formId)}&filter=${encodeURIComponent(filter)}`;
+
+  const noticeText =
+    notice === 'deleted'
+      ? '🗑️ Submission deleted.'
+      : notice === 'released'
+      ? '✅ Submission marked as clean and notification email sent.'
+      : notice === 'released_no_email'
+      ? '✅ Submission marked as clean (no email provider configured for this site).'
+      : notice === 'marked_spam'
+      ? '🛡️ Submission moved to quarantine (spam).'
+      : '';
 
   const content = html`
-    <div class="card">
-      <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 16px;">
-        <h2 style="margin: 0; font-size: 20px;">Form Submissions</h2>
+    ${noticeText ? html`<div class="notice">${noticeText}</div>` : ''}
+
+    <div class="kpi-grid">
+      <div class="kpi-card">
+        <div class="kpi-label">Total Submissions${siteId ? ` (${siteId})` : ''}</div>
+        <div class="kpi-value">${stats.total}</div>
       </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Clean Inquiries</div>
+        <div class="kpi-value" style="color: var(--success);">${stats.clean}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Quarantined Spam</div>
+        <div class="kpi-value" style="color: var(--danger);">${stats.spam}</div>
+      </div>
+      <div class="kpi-card">
+        <div class="kpi-label">Last 7 Days</div>
+        <div class="kpi-value" style="color: #38bdf8;">${stats.last7Days}</div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 16px;">
+        <div style="display: flex; align-items: center; gap: 10px; flex-wrap: wrap;">
+          <h2 style="margin: 0; font-size: 20px;">Form Submissions</h2>
+          <span class="badge">${storageEngine.toUpperCase()}</span>
+          <span class="badge ${sys1popActive ? 'badge-success' : 'badge-warning'}">Sys1Pop: ${sys1popActive ? 'On' : 'Off'}</span>
+        </div>
+        <div style="display: flex; gap: 8px; flex-wrap: wrap;">
+          <button type="button" class="btn btn-secondary" onclick="triggerDigest(true)">Preview Digest</button>
+          <button type="button" class="btn btn-secondary" onclick="triggerDigest(false)">Send Digest Now</button>
+          <a href="/admin/export?format=csv&${exportQuery}" class="btn btn-secondary">Export CSV</a>
+          <a href="/admin/export?format=json&${exportQuery}" class="btn btn-secondary">Export JSON</a>
+        </div>
+      </div>
+
+      <div id="digest-result" style="display: none; margin-bottom: 16px;"></div>
+
       <form method="GET" action="/admin" class="filter-bar">
-        <input type="text" name="siteId" placeholder="Filter by Site ID..." value="${siteId}">
-        <input type="text" name="formId" placeholder="Filter by Form ID..." value="${formId}">
+        <select name="siteId" onchange="this.form.submit()">
+          <option value="">All Sites</option>
+          ${facets.sites.map((s) => html`<option value="${s}" ${siteId === s ? 'selected' : ''}>${s}</option>`)}
+          ${siteId && !facets.sites.includes(siteId) ? html`<option value="${siteId}" selected>${siteId}</option>` : ''}
+        </select>
+        <select name="formId" onchange="this.form.submit()">
+          <option value="">All Forms</option>
+          ${facets.forms.map((f) => html`<option value="${f}" ${formId === f ? 'selected' : ''}>${f}</option>`)}
+          ${formId && !facets.forms.includes(formId) ? html`<option value="${formId}" selected>${formId}</option>` : ''}
+        </select>
         <select name="filter" onchange="this.form.submit()">
           <option value="all" ${filter === 'all' ? 'selected' : ''}>Status: All</option>
           <option value="clean" ${filter === 'clean' ? 'selected' : ''}>Inbox (Clean)</option>
@@ -259,6 +369,31 @@ adminApp.get('/', async (c) => {
         <button type="submit" class="btn">Filter</button>
         ${siteId || formId || filter !== 'all' ? html`<a href="/admin" class="btn btn-secondary">Clear</a>` : ''}
       </form>
+
+      <script>
+        async function triggerDigest(dryRun) {
+          const siteId = new URLSearchParams(window.location.search).get('siteId') || '';
+          if (!dryRun && !confirm('Send weekly digest email now' + (siteId ? ' for ' + siteId : ' for all active sites') + '?')) {
+            return;
+          }
+          const box = document.getElementById('digest-result');
+          box.style.display = 'block';
+          box.innerHTML = '<div class="notice notice-warn">Running ' + (dryRun ? 'dry-run preview' : 'live per-site digest') + '...</div>';
+          try {
+            const params = new URLSearchParams();
+            if (dryRun) params.set('dryRun', 'true');
+            if (siteId) params.set('siteId', siteId);
+            const res = await fetch('/admin/spam-digest?' + params.toString(), { method: 'POST' });
+            const data = await res.json();
+            box.innerHTML = '<div class="notice"><strong>' + (dryRun ? 'Digest Preview' : 'Digest Dispatched') + ':</strong> ' +
+              data.sitesProcessed + ' site(s) evaluated, ' + data.sentCount + ' digest(s) ' + (dryRun ? 'ready' : 'sent') +
+              '.<details style="margin-top:8px;"><summary style="cursor:pointer;">Details</summary><pre style="margin-top:8px;">' +
+              JSON.stringify(data.results, null, 2).replace(/</g, '&lt;') + '</pre></details></div>';
+          } catch (err) {
+            box.innerHTML = '<div class="notice notice-warn">Failed to run digest: ' + err.message + '</div>';
+          }
+        }
+      </script>
 
       ${submissions.length === 0
         ? html`<p style="color: var(--text-muted); text-align: center; padding: 40px 0;">No submissions found.</p>`
@@ -373,14 +508,43 @@ adminApp.get('/submissions/:id', async (c) => {
 
   const entries = Object.entries(sub.data || {});
   const attachments = sub.attachments || [];
+  const isSpam = !!(sub.metadata?.spam?.isSpam ?? sub.metadata?.isSpam);
+  const notice = c.req.query('notice') || '';
+  const detailQuery = `siteId=${encodeURIComponent(sub.siteId)}&formId=${encodeURIComponent(sub.formId)}`;
+
+  const noticeText =
+    notice === 'released'
+      ? '✅ Marked as clean and forwarded via site email provider.'
+      : notice === 'released_no_email'
+      ? '✅ Marked as clean (no email provider configured for this site).'
+      : notice === 'marked_spam'
+      ? '🛡️ Marked as spam and quarantined.'
+      : '';
 
   const content = html`
-    <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px;">
+    ${noticeText ? html`<div class="notice">${noticeText}</div>` : ''}
+    <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 20px;">
       <div>
         <a href="/admin" style="color: var(--text-muted); text-decoration: none; font-size: 13px;">← Back to Submissions</a>
         <h1 style="margin: 4px 0 0 0; font-size: 22px;">Submission <code>${sub.id}</code></h1>
       </div>
-      <span class="badge" style="font-size: 14px; padding: 6px 12px;">${sub.siteId}</span>
+      <div style="display: flex; align-items: center; gap: 8px; flex-wrap: wrap;">
+        <span class="badge" style="font-size: 13px; padding: 6px 12px;">${sub.siteId}</span>
+        ${isSpam
+          ? html`
+            <form method="POST" action="/admin/submissions/${sub.id}/release?${detailQuery}" style="margin: 0;">
+              <button type="submit" class="btn btn-success">✓ Not Spam — Release &amp; Send</button>
+            </form>
+          `
+          : html`
+            <form method="POST" action="/admin/submissions/${sub.id}/mark-spam?${detailQuery}" style="margin: 0;">
+              <button type="submit" class="btn btn-secondary">🛡️ Mark as Spam</button>
+            </form>
+          `}
+        <form method="POST" action="/admin/submissions/${sub.id}/delete?${detailQuery}" style="margin: 0;" onsubmit="return confirm('Permanently delete this submission?');">
+          <button type="submit" class="btn btn-danger">Delete</button>
+        </form>
+      </div>
     </div>
 
     <div class="grid-2">
@@ -523,34 +687,222 @@ adminApp.get('/submissions/:id', async (c) => {
   return c.html(adminLayout(`Submission ${sub.id}`, user, content));
 });
 
-// 3. Spam Digest On-Demand Trigger / Diagnostic Endpoint
+// 3. Triage Actions: Release from Spam & Send Email
+adminApp.post('/submissions/:id/release', async (c) => {
+  const user = c.get('user');
+  const logger = createLogger(c.env as Record<string, string | undefined>);
+  const id = c.req.param('id');
+  const siteId = c.req.query('siteId') || '';
+  const formId = c.req.query('formId') || '';
+
+  const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
+  const activeKv = storageEngine === 'kv' ? c.env.KV : undefined;
+  const activeDb = storageEngine === 'd1' ? c.env.DB : undefined;
+
+  const sub = await getSubmission(activeKv, activeDb, id, siteId, formId);
+  if (!sub) return c.json({ success: false, error: 'Submission not found' }, 404);
+
+  await updateSubmissionMetadata(
+    sub.id,
+    sub.siteId,
+    sub.formId,
+    (prev) => ({
+      ...prev,
+      isSpam: false,
+      spam: prev.spam ? { ...prev.spam, isSpam: false } : prev.spam,
+      manualOverride: {
+        action: 'released',
+        by: user.email,
+        at: new Date().toISOString(),
+      },
+    }),
+    activeKv,
+    activeDb,
+    logger
+  );
+
+  const envRecord = c.env as Record<string, string | undefined>;
+  const rawProtected =
+    resolveSiteEnv(envRecord, 'PROTECTED_FIELDS', sub.siteId) ||
+    resolveSiteEnv(envRecord, 'EMAIL_PROTECTED_FIELDS', sub.siteId) ||
+    resolveSiteEnv(envRecord, 'SENSITIVE_FIELDS', sub.siteId) ||
+    '';
+  const protectedFields = rawProtected.split(',').map((s) => s.trim()).filter(Boolean);
+  const emailConfig = resolveSiteEmailConfig(envRecord, sub.siteId, protectedFields);
+
+  let sent = false;
+  if (emailConfig.provider !== 'none' && emailConfig.to && emailConfig.from) {
+    const emailRes = await sendEmailNotification(
+      emailConfig,
+      {
+        formId: sub.formId,
+        siteId: sub.siteId,
+        submissionId: sub.id,
+        data: sub.data,
+        metadata: sub.metadata,
+      },
+      logger
+    );
+    sent = !!emailRes?.success;
+  }
+
+  const accept = c.req.header('accept') || '';
+  if (accept.includes('application/json') && !accept.includes('text/html')) {
+    return c.json({ success: true, id: sub.id, isSpam: false, emailSent: sent });
+  }
+  return c.redirect(
+    `/admin/submissions/${sub.id}?siteId=${encodeURIComponent(sub.siteId)}&formId=${encodeURIComponent(sub.formId)}&notice=${sent ? 'released' : 'released_no_email'}`
+  );
+});
+
+// 4. Triage Action: Mark as Spam
+adminApp.post('/submissions/:id/mark-spam', async (c) => {
+  const user = c.get('user');
+  const logger = createLogger(c.env as Record<string, string | undefined>);
+  const id = c.req.param('id');
+  const siteId = c.req.query('siteId') || '';
+  const formId = c.req.query('formId') || '';
+
+  const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
+  const activeKv = storageEngine === 'kv' ? c.env.KV : undefined;
+  const activeDb = storageEngine === 'd1' ? c.env.DB : undefined;
+
+  const sub = await getSubmission(activeKv, activeDb, id, siteId, formId);
+  if (!sub) return c.json({ success: false, error: 'Submission not found' }, 404);
+
+  await updateSubmissionMetadata(
+    sub.id,
+    sub.siteId,
+    sub.formId,
+    (prev) => ({
+      ...prev,
+      isSpam: true,
+      spam: prev.spam
+        ? { ...prev.spam, isSpam: true }
+        : { engineVersion: 'manual', score: 100, isSpam: true, threshold: 60, reasons: ['Manually flagged as spam'], metrics: {} },
+      manualOverride: {
+        action: 'marked_spam',
+        by: user.email,
+        at: new Date().toISOString(),
+      },
+    }),
+    activeKv,
+    activeDb,
+    logger
+  );
+
+  const accept = c.req.header('accept') || '';
+  if (accept.includes('application/json') && !accept.includes('text/html')) {
+    return c.json({ success: true, id: sub.id, isSpam: true });
+  }
+  return c.redirect(
+    `/admin/submissions/${sub.id}?siteId=${encodeURIComponent(sub.siteId)}&formId=${encodeURIComponent(sub.formId)}&notice=marked_spam`
+  );
+});
+
+// 5. Triage Action: Delete Submission
+adminApp.post('/submissions/:id/delete', async (c) => {
+  const logger = createLogger(c.env as Record<string, string | undefined>);
+  const id = c.req.param('id');
+  const siteId = c.req.query('siteId') || '';
+  const formId = c.req.query('formId') || '';
+
+  const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
+  const activeKv = storageEngine === 'kv' ? c.env.KV : undefined;
+  const activeDb = storageEngine === 'd1' ? c.env.DB : undefined;
+
+  const deleted = await deleteSubmission(id, siteId, formId, activeKv, activeDb, logger);
+  const accept = c.req.header('accept') || '';
+  if (accept.includes('application/json') && !accept.includes('text/html')) {
+    return c.json({ success: deleted, id }, deleted ? 200 : 404);
+  }
+  return c.redirect('/admin?notice=deleted');
+});
+
+// 6. Export Submissions (CSV / JSON)
+adminApp.get('/export', async (c) => {
+  const format = (c.req.query('format') || 'json').toLowerCase();
+  const siteId = c.req.query('siteId') || '';
+  const formId = c.req.query('formId') || '';
+  const filter = (c.req.query('filter') || 'all') as 'all' | 'clean' | 'spam';
+  const limit = Math.min(parseInt(c.req.query('limit') || '500', 10), 1000);
+
+  const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
+  const submissions = await getSubmissions(
+    storageEngine === 'kv' ? c.env.KV : undefined,
+    storageEngine === 'd1' ? c.env.DB : undefined,
+    formId,
+    siteId,
+    limit,
+    0,
+    filter
+  );
+
+  const dateTag = new Date().toISOString().slice(0, 10);
+  if (format === 'csv') {
+    const escapeCsv = (val: any) => {
+      const s = typeof val === 'object' && val !== null ? JSON.stringify(val) : String(val ?? '');
+      return `"${s.replace(/"/g, '""')}"`;
+    };
+    const headers = ['id', 'timestamp', 'siteId', 'formId', 'isSpam', 'spamScore', 'ip', 'data'];
+    const rows = submissions.map((sub) => [
+      escapeCsv(sub.id),
+      escapeCsv(sub.metadata?.timestamp || ''),
+      escapeCsv(sub.siteId),
+      escapeCsv(sub.formId),
+      escapeCsv(sub.metadata?.spam?.isSpam ?? sub.metadata?.isSpam ?? false),
+      escapeCsv(sub.metadata?.spam?.score ?? sub.metadata?.spamScore ?? ''),
+      escapeCsv(sub.metadata?.ip || ''),
+      escapeCsv(sub.data || {}),
+    ].join(','));
+
+    return new Response([headers.join(','), ...rows].join('\n'), {
+      headers: {
+        'Content-Type': 'text/csv; charset=utf-8',
+        'Content-Disposition': `attachment; filename="freeformer-submissions-${dateTag}.csv"`,
+      },
+    });
+  }
+
+  return new Response(JSON.stringify(submissions, null, 2), {
+    headers: {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Content-Disposition': `attachment; filename="freeformer-submissions-${dateTag}.json"`,
+    },
+  });
+});
+
+// 7. Spam Digest On-Demand Trigger / Diagnostic Endpoint (Per-Site)
 adminApp.post('/spam-digest', async (c) => {
   const logger = createLogger(c.env as Record<string, string | undefined>);
   const dryRun = c.req.query('dryRun') === 'true';
   const days = parseInt(c.req.query('days') || '7', 10);
   const siteId = c.req.query('siteId') || undefined;
+  const mode = (c.req.query('mode') || c.env.SPAM_DIGEST_MODE || 'comprehensive') as 'comprehensive' | 'spam_only';
 
-  const emailConfig = {
-    provider: ((c.env.EMAIL_PROVIDER || 'none').toLowerCase()) as any,
-    apiKey: c.env.EMAIL_API_KEY || '',
-    from: c.env.EMAIL_FROM || '',
-    to: c.env.SPAM_DIGEST_EMAIL_TO || c.env.EMAIL_TO || '',
-    mailgunDomain: c.env.MAILGUN_DOMAIN,
-    mailtrapInboxId: c.env.MAILTRAP_INBOX_ID,
-    zohoApiUrl: c.env.ZOHO_API_URL,
-    siteId,
+  const storageEngine = (c.env.STORAGE_ENGINE || (c.env.DB ? 'd1' : 'kv')).toLowerCase();
+  const storage = {
+    kv: storageEngine === 'kv' ? c.env.KV : undefined,
+    db: storageEngine === 'd1' ? c.env.DB : undefined,
   };
 
   const workerOrigin = new URL(c.req.url).origin;
-  const adminUrl = `${workerOrigin}/admin?filter=spam`;
+  const envRecord = c.env as Record<string, string | undefined>;
 
-  const result = await generateAndSendSpamDigest(
-    { kv: c.env.KV, db: c.env.DB },
-    emailConfig,
-    { days, siteId, adminUrl, dryRun },
+  const summary = await runPerSiteWeeklyDigests(
+    storage,
+    envRecord,
+    resolveSiteEnv,
+    {
+      days,
+      siteId,
+      mode,
+      adminBaseUrl: c.env.ADMIN_BASE_URL || workerOrigin,
+      dryRun,
+    },
     logger
   );
 
-  return c.json(result);
+  return c.json(summary);
 });
 

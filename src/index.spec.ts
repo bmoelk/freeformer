@@ -603,6 +603,160 @@ describe('FreeFormer Unit Tests', () => {
             expect(body.configured).toBe(true);
         });
     });
+
+    describe('Admin UI KPIs, Triage Actions, and Export', () => {
+        const makeMockDb = (initialRows: any[]) => {
+            let rows = [...initialRows];
+            return {
+                getRows: () => rows,
+                prepare: (sql: string) => ({
+                    all: async () => {
+                        if (sql.includes('SELECT DISTINCT site_id')) {
+                            return { results: Array.from(new Set(rows.map((r) => r.site_id))).map((site_id) => ({ site_id })) };
+                        }
+                        if (sql.includes('SELECT DISTINCT form_id')) {
+                            return { results: Array.from(new Set(rows.map((r) => r.form_id))).map((form_id) => ({ form_id })) };
+                        }
+                        return { results: rows };
+                    },
+                    bind: (...params: any[]) => ({
+                        all: async () => ({ results: rows }),
+                        first: async () => {
+                            if (sql.includes('COUNT(*) as total')) {
+                                const spam = rows.filter((r) => JSON.parse(r.metadata).isSpam).length;
+                                return { total: rows.length, spam, last7Days: rows.length };
+                            }
+                            if (sql.includes('WHERE id = ?')) {
+                                return rows.find((r) => r.id === params[0]) || null;
+                            }
+                            return null;
+                        },
+                        run: async () => {
+                            if (sql.startsWith('UPDATE submissions SET metadata = ? WHERE id = ?')) {
+                                const target = rows.find((r) => r.id === params[1]);
+                                if (target) target.metadata = params[0];
+                                return { meta: { changes: target ? 1 : 0 } };
+                            }
+                            if (sql.startsWith('DELETE FROM submissions WHERE id = ?')) {
+                                const before = rows.length;
+                                rows = rows.filter((r) => r.id !== params[0]);
+                                return { meta: { changes: before - rows.length } };
+                            }
+                            return { meta: { changes: 0 } };
+                        },
+                    }),
+                }),
+            };
+        };
+
+        it('renders Admin dashboard with KPI cards, site/form dropdowns, and digest controls', async () => {
+            const db = makeMockDb([
+                {
+                    id: 'sub-1',
+                    form_id: 'contact',
+                    site_id: 'brainendeavor.com',
+                    data: JSON.stringify({ name: 'Jane', email: 'jane@example.com', message: 'Hi' }),
+                    metadata: JSON.stringify({ timestamp: new Date().toISOString(), isSpam: false, spam: { isSpam: false, score: 10, threshold: 60 } }),
+                    created_at: new Date().toISOString(),
+                },
+            ]);
+            const res = await app.request('/admin', { headers: { Authorization: 'Bearer secret-key' } }, {
+                API_KEY: 'secret-key',
+                STORAGE_ENGINE: 'd1',
+                DB: db as any,
+            });
+            expect(res.status).toBe(200);
+            const html = await res.text();
+            expect(html).toContain('Total Submissions');
+            expect(html).toContain('Preview Digest');
+            expect(html).toContain('Send Digest Now');
+            expect(html).toContain('Export CSV');
+            expect(html).toContain('brainendeavor.com');
+        });
+
+        it('releases quarantined spam submission and sends email notification', async () => {
+            const db = makeMockDb([
+                {
+                    id: 'sub-spam-1',
+                    form_id: 'contact',
+                    site_id: 'brainendeavor.com',
+                    data: JSON.stringify({ name: 'Legit', email: 'legit@example.com', message: 'Real inquiry' }),
+                    metadata: JSON.stringify({ timestamp: new Date().toISOString(), isSpam: true, spam: { isSpam: true, score: 65, threshold: 60 } }),
+                    created_at: new Date().toISOString(),
+                },
+            ]);
+            const res = await app.request(
+                '/admin/submissions/sub-spam-1/release?siteId=brainendeavor.com&formId=contact',
+                {
+                    method: 'POST',
+                    headers: { Authorization: 'Bearer secret-key', Accept: 'application/json' },
+                },
+                {
+                    API_KEY: 'secret-key',
+                    STORAGE_ENGINE: 'd1',
+                    DB: db as any,
+                    EMAIL_PROVIDER_BRAINENDEAVOR: 'console',
+                    EMAIL_FROM_BRAINENDEAVOR: 'contact@brainendeavor.com',
+                    EMAIL_TO_BRAINENDEAVOR: 'brian@brainendeavor.com',
+                }
+            );
+            expect(res.status).toBe(200);
+            const body = await res.json() as any;
+            expect(body.success).toBe(true);
+            expect(body.isSpam).toBe(false);
+            expect(body.emailSent).toBe(true);
+            const updatedMeta = JSON.parse(db.getRows()[0].metadata);
+            expect(updatedMeta.isSpam).toBe(false);
+            expect(updatedMeta.manualOverride.action).toBe('released');
+        });
+
+        it('deletes a submission via POST /admin/submissions/:id/delete', async () => {
+            const db = makeMockDb([
+                {
+                    id: 'sub-del-1',
+                    form_id: 'contact',
+                    site_id: 'brainendeavor.com',
+                    data: JSON.stringify({ name: 'Bye' }),
+                    metadata: JSON.stringify({ timestamp: new Date().toISOString(), isSpam: true }),
+                    created_at: new Date().toISOString(),
+                },
+            ]);
+            const res = await app.request(
+                '/admin/submissions/sub-del-1/delete',
+                {
+                    method: 'POST',
+                    headers: { Authorization: 'Bearer secret-key', Accept: 'application/json' },
+                },
+                { API_KEY: 'secret-key', STORAGE_ENGINE: 'd1', DB: db as any }
+            );
+            expect(res.status).toBe(200);
+            expect(db.getRows().length).toBe(0);
+        });
+
+        it('exports submissions as CSV via GET /admin/export?format=csv', async () => {
+            const db = makeMockDb([
+                {
+                    id: 'sub-csv-1',
+                    form_id: 'contact',
+                    site_id: 'coeval.us',
+                    data: JSON.stringify({ name: 'Alex', message: 'Hello, "world"' }),
+                    metadata: JSON.stringify({ timestamp: '2026-12-06T00:00:00.000Z', isSpam: false, ip: '1.2.3.4' }),
+                    created_at: '2026-12-06T00:00:00.000Z',
+                },
+            ]);
+            const res = await app.request(
+                '/admin/export?format=csv',
+                { headers: { Authorization: 'Bearer secret-key' } },
+                { API_KEY: 'secret-key', STORAGE_ENGINE: 'd1', DB: db as any }
+            );
+            expect(res.status).toBe(200);
+            expect(res.headers.get('content-type')).toContain('text/csv');
+            const csv = await res.text();
+            expect(csv).toContain('id,timestamp,siteId,formId,isSpam,spamScore,ip,data');
+            expect(csv).toContain('sub-csv-1');
+            expect(csv).toContain('coeval.us');
+        });
+    });
 });
 
 
