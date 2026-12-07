@@ -903,6 +903,56 @@ describe('FreeFormer Unit Tests', () => {
             expect(skipRes.status).toBe(200);
             expect(sys1Calls).toBe(1); // Still 1 — skipped!
         });
+
+        it('does not quarantine when Sys1Pop returns contradictory category (legitimate_inquiry) or low confidence', async () => {
+            const kv = makeKvMock();
+            const mockContradictorySys1 = {
+                async fetch() {
+                    return new Response(
+                        JSON.stringify({
+                            decisions: {
+                                is_spam: { type: 'boolean', value: true, probability: 0.54 },
+                                spam_category: { type: 'choice', winner: 'legitimate_inquiry', confidence: 0.72, distribution: {} },
+                                risk_score: { type: 'score', expected_value: 2.08, distribution: [] },
+                            },
+                            metrics: { tokenize_ms: 1.0, forward_pass_ms: 10.0, total_ms: 12.0 },
+                            cached: false,
+                            model_id: 'spam-detector-v1',
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                },
+            };
+
+            const res = await app.request(
+                '/submit',
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        formId: 'contact',
+                        siteId: 'splitphase.io',
+                        data: {
+                            name: 'Ed Marks',
+                            email: 'emarks@splitphase.io',
+                            message: 'I would like to discuss a project with you.',
+                        },
+                    }),
+                },
+                {
+                    DEV_MOCK_TURNSTILE: 'true',
+                    STORAGE_ENGINE: 'kv',
+                    KV: kv as any,
+                    SYS1POP: mockContradictorySys1 as any,
+                }
+            );
+
+            expect(res.status).toBe(200);
+            const body = await res.json() as any;
+            const stored = JSON.parse(kv.store.get(`submission:splitphase.io:contact:${body.submissionId}`)!);
+            expect(stored.metadata.isSpam).toBe(false);
+            expect(stored.metadata.sys1popVerdict.category).toBe('legitimate_inquiry');
+        });
     });
 });
 

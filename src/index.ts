@@ -286,7 +286,7 @@ app.get('/', async (c) => {
 
     return c.json({
         service: 'FreeFormer',
-        version: '1.2.0',
+        version: '1.2.1',
         status: 'healthy',
         environment: c.env.ENVIRONMENT || 'production',
         logLevel: logger.getLevel(),
@@ -676,17 +676,22 @@ app.post('/submit', async (c) => {
                     const sys1Token = resolveSiteEnv(envRecord, 'SYS1POP_API_TOKEN', resolvedSiteId);
                     const sys1Verdict = await evaluateWithSys1Pop(sys1Target, data, resolvedSiteId, sys1Model, sys1Token);
                     if (sys1Verdict) {
-                        if (sys1Verdict.isSpam) {
+                        const isConsistentSpam =
+                            sys1Verdict.isSpam &&
+                            sys1Verdict.category !== 'legitimate_inquiry' &&
+                            sys1Verdict.confidence >= 0.65;
+
+                        if (isConsistentSpam) {
                             currentIsSpam = true;
                             currentSpamAnalysis.isSpam = true;
                             currentSpamAnalysis.score = Math.max(currentSpamAnalysis.score, spamThreshold);
                             currentSpamAnalysis.reasons.push(
-                                `SYS1POP_NEURAL_SPAM: Classified as "${sys1Verdict.category}" with risk score ${sys1Verdict.riskScore}`
+                                `SYS1POP_NEURAL_SPAM: Classified as "${sys1Verdict.category}" (conf ${(sys1Verdict.confidence * 100).toFixed(0)}%, risk ${sys1Verdict.riskScore.toFixed(2)})`
                             );
                         } else {
                             logger.debug(
                                 'Sys1Pop',
-                                `CLEAN | Site: "${resolvedSiteId}" | Category: "${sys1Verdict.category}" | Confidence: ${sys1Verdict.confidence.toFixed(2)} | Risk: ${sys1Verdict.riskScore.toFixed(2)}`
+                                `CLEAN | Site: "${resolvedSiteId}" | isSpam: ${sys1Verdict.isSpam} | Category: "${sys1Verdict.category}" | Confidence: ${sys1Verdict.confidence.toFixed(2)} | Risk: ${sys1Verdict.riskScore.toFixed(2)}`
                             );
                         }
 
