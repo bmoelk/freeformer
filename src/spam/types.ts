@@ -28,6 +28,7 @@ export interface SpamAnalysisResult {
 export interface SpamEvaluationOptions {
   threshold?: number;
   categories?: SpamCategory[] | string[] | string;
+  suspiciousTlds?: string | string[];
   honeypotFields?: string[];
   customKeywords?: string[];
   clientIp?: string;

@@ -253,7 +253,7 @@ describe('FreeFormer Spam Detection Engine', () => {
     it('attaches the engine version and complete telemetry', () => {
       const result = evaluateSpam({ name: 'Test', email: 'test@example.com', message: 'Hello' });
       expect(result.engineVersion).toBe(SPAM_ENGINE_VERSION);
-      expect(result.engineVersion).toBe('1.0.0');
+      expect(result.engineVersion).toBe('1.1.0');
       expect(result.analyzedAt).toBeDefined();
       expect(typeof result.score).toBe('number');
       expect(typeof result.isSpam).toBe('boolean');

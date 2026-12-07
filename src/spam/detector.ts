@@ -14,9 +14,9 @@ import {
   normalizeSpamCategories,
   type SpamCategory,
 } from './keywords';
-import { isDisposableEmail, hasSuspiciousTld } from './disposable-domains';
+import { isDisposableEmail, hasSuspiciousTld, resolveSuspiciousTlds } from './disposable-domains';
 
-export const SPAM_ENGINE_VERSION = '1.0.0';
+export const SPAM_ENGINE_VERSION = '1.1.0';
 
 export const DEFAULT_HONEYPOT_FIELDS = [
   '_hp',
@@ -47,6 +47,7 @@ export function evaluateSpam(
 
   const activeCategories = normalizeSpamCategories(options.categories);
   const appliedCategories = Array.from(activeCategories);
+  const activeSuspiciousTlds = resolveSuspiciousTlds(options.suspiciousTlds);
 
   let rawScore = 0;
   const reasons: string[] = [];
@@ -189,7 +190,7 @@ export function evaluateSpam(
       reasons.push('DISPOSABLE_EMAIL: Domain is a known burner address (+35)');
     }
 
-    if (hasSuspiciousTld(primaryEmail)) {
+    if (hasSuspiciousTld(primaryEmail, activeSuspiciousTlds)) {
       metrics.suspiciousTld = true;
       rawScore += 15;
       reasons.push('SUSPICIOUS_TLD: Email domain uses high-abuse TLD (+15)');
@@ -198,7 +199,7 @@ export function evaluateSpam(
 
   // Check URLs for suspicious TLDs
   for (const url of links) {
-    if (hasSuspiciousTld(url)) {
+    if (hasSuspiciousTld(url, activeSuspiciousTlds)) {
       metrics.suspiciousTld = true;
       rawScore += 15;
       reasons.push('SUSPICIOUS_URL_TLD: Linked domain uses high-abuse TLD (+15)');

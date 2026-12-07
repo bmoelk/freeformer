@@ -9,7 +9,8 @@ export type SpamCategory =
   | 'phishing'
   | 'pharma_adult'
   | 'shortener'
-  | 'markup';
+  | 'markup'
+  | 'promo';
 
 export const ALL_SPAM_CATEGORIES: readonly SpamCategory[] = [
   'seo',
@@ -18,6 +19,7 @@ export const ALL_SPAM_CATEGORIES: readonly SpamCategory[] = [
   'pharma_adult',
   'shortener',
   'markup',
+  'promo',
 ] as const;
 
 export interface SpamPattern {
@@ -76,6 +78,8 @@ export function normalizeSpamCategories(
     // Aliases
     if (cleaned === 'pharma' || cleaned === 'adult') {
       result.add('pharma_adult');
+    } else if (cleaned === 'affiliate' || cleaned === 'sales' || cleaned === 'dropship') {
+      result.add('promo');
     }
   }
 
@@ -171,5 +175,13 @@ export const SPAM_PATTERNS: SpamPattern[] = [
     category: 'markup',
     weight: 25,
     regex: /(\[url=[^\]]+\]|<a\s+href=|<script\b|\[link=[^\]]+\])/i,
+  },
+
+  // 7. Unsolicited Product, Affiliate & Dropship Promos
+  {
+    name: 'Unsolicited Product / Affiliate Pitch',
+    category: 'promo',
+    weight: 20,
+    regex: /\b(i\s+just\s+discovered\s+these|have\s+a\s+look\s+over\s+here|check\s+out\s+(?:our|this|these)\s+(?:new\s+)?(?:store|shop|deal|deals|discount|collection|products?)|use\s+(?:my\s+)?(?:promo|discount|coupon)\s+code|limited[\s-]+time\s+(?:offer|discount|sale)|shop\s+now\s+at)\b/i,
   },
 ];
