@@ -286,7 +286,7 @@ app.get('/', async (c) => {
 
     return c.json({
         service: 'FreeFormer',
-        version: '1.1.0',
+        version: '1.2.0',
         status: 'healthy',
         environment: c.env.ENVIRONMENT || 'production',
         logLevel: logger.getLevel(),
@@ -762,8 +762,15 @@ app.post('/submit', async (c) => {
             }
         };
 
-        if (c.executionCtx?.waitUntil) {
-            c.executionCtx.waitUntil(backgroundTask());
+        let executionCtx: ExecutionContext | undefined;
+        try {
+            executionCtx = c.executionCtx;
+        } catch {
+            // Hono throws if no ExecutionContext is attached (e.g. unit tests)
+        }
+
+        if (executionCtx?.waitUntil) {
+            executionCtx.waitUntil(backgroundTask());
         } else {
             await backgroundTask();
         }

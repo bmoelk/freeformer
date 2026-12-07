@@ -39,18 +39,28 @@ export async function evaluateWithSys1Pop(
     return null;
   }
 
-  // Extract contact fields and textual state
+  // Extract contact fields and textual state (avoid duplicating name/email in message body)
   const name = String(formData.name || formData.fullname || '').trim();
   const email = String(formData.email || '').trim();
-  const message = Object.entries(formData)
-    .filter(([k]) => !['_hp', 'website', 'company_url', 'honeypot'].includes(k.toLowerCase()))
-    .map(([k, v]) => `${k}: ${v}`)
-    .join(' | ');
+  const excludedKeys = new Set([
+    '_hp',
+    'website',
+    'company_url',
+    'honeypot',
+    'name',
+    'fullname',
+    'email',
+  ]);
+  const messageEntries = Object.entries(formData)
+    .filter(([k, v]) => !excludedKeys.has(k.toLowerCase()) && v !== undefined && v !== null && String(v).trim() !== '');
+  const message = messageEntries.length === 1
+    ? String(messageEntries[0][1]).trim()
+    : messageEntries.map(([k, v]) => `${k}: ${String(v).trim()}`).join(' | ');
 
   try {
     const res = await sys1.decide({
       model: modelName,
-      state: `Site: ${siteId} | Name: ${name} | Email: ${email} | Content: ${message}`,
+      state: `Site: ${siteId} | Name: ${name} | Email: ${email} | Message: ${message}`,
       questions: [
         { type: 'boolean', id: 'is_spam' },
         {

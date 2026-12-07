@@ -757,6 +757,153 @@ describe('FreeFormer Unit Tests', () => {
             expect(csv).toContain('coeval.us');
         });
     });
+
+    describe('Sys1Pop Neural Triage Gating & Verdict Persistence', () => {
+        const makeKvMock = () => {
+            const store = new Map<string, string>();
+            return {
+                store,
+                get: async (key: string, type?: string) => {
+                    const val = store.get(key);
+                    if (val === undefined) return null;
+                    return type === 'json' ? JSON.parse(val) : val;
+                },
+                put: async (key: string, val: string) => { store.set(key, val); },
+                delete: async (key: string) => { store.delete(key); },
+                list: async () => ({ keys: Array.from(store.keys()).map((name) => ({ name })) }),
+            };
+        };
+
+        it('invokes Sys1Pop by default (SYS1POP_MIN_SCORE=0) even on low-score submissions and quarantines on spam verdict', async () => {
+            const kv = makeKvMock();
+            let sys1Calls = 0;
+            const mockSys1 = {
+                async fetch() {
+                    sys1Calls++;
+                    return new Response(
+                        JSON.stringify({
+                            decisions: {
+                                is_spam: { type: 'boolean', value: true, probability: 0.92 },
+                                spam_category: { type: 'choice', winner: 'commercial_sales_pitch', confidence: 0.88, distribution: {} },
+                                risk_score: { type: 'score', expected_value: 4.1, distribution: [] },
+                            },
+                            metrics: { tokenize_ms: 1.0, forward_pass_ms: 10.0, total_ms: 12.0 },
+                            cached: false,
+                            model_id: 'spam-detector-v1',
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                },
+            };
+
+            const res = await app.request(
+                '/submit',
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        formId: 'contact',
+                        siteId: 'example.com',
+                        data: {
+                            name: 'Sarah',
+                            email: 'sarah@gmail.com',
+                            message: 'Hey there, take a look at https://example.org for our new spring items!',
+                        },
+                    }),
+                },
+                {
+                    DEV_MOCK_TURNSTILE: 'true',
+                    STORAGE_ENGINE: 'kv',
+                    KV: kv as any,
+                    SYS1POP: mockSys1 as any,
+                }
+            );
+
+            expect(res.status).toBe(200);
+            const body = await res.json() as any;
+            expect(sys1Calls).toBe(1);
+
+            const storedRaw = kv.store.get(`submission:example.com:contact:${body.submissionId}`);
+            expect(storedRaw).toBeDefined();
+            const stored = JSON.parse(storedRaw!);
+            expect(stored.metadata.isSpam).toBe(true);
+            expect(stored.metadata.sys1popVerdict.isSpam).toBe(true);
+            expect(stored.metadata.sys1popVerdict.category).toBe('commercial_sales_pitch');
+        });
+
+        it('persists sys1popVerdict on clean verdicts and respects explicit SYS1POP_MIN_SCORE', async () => {
+            const kv = makeKvMock();
+            let sys1Calls = 0;
+            const mockSys1 = {
+                async fetch() {
+                    sys1Calls++;
+                    return new Response(
+                        JSON.stringify({
+                            decisions: {
+                                is_spam: { type: 'boolean', value: false, probability: 0.08 },
+                                spam_category: { type: 'choice', winner: 'legitimate_inquiry', confidence: 0.94, distribution: {} },
+                                risk_score: { type: 'score', expected_value: 1.2, distribution: [] },
+                            },
+                            metrics: { tokenize_ms: 1.0, forward_pass_ms: 10.0, total_ms: 12.0 },
+                            cached: false,
+                            model_id: 'spam-detector-v1',
+                        }),
+                        { status: 200, headers: { 'Content-Type': 'application/json' } }
+                    );
+                },
+            };
+
+            // 1. Default SYS1POP_MIN_SCORE=0 runs Sys1Pop on score-0 message and persists clean verdict
+            const cleanRes = await app.request(
+                '/submit',
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        formId: 'contact',
+                        siteId: 'example.com',
+                        data: { name: 'Jane', email: 'jane@example.com', message: 'Hello, quick question about pricing.' },
+                    }),
+                },
+                {
+                    DEV_MOCK_TURNSTILE: 'true',
+                    STORAGE_ENGINE: 'kv',
+                    KV: kv as any,
+                    SYS1POP: mockSys1 as any,
+                }
+            );
+            expect(cleanRes.status).toBe(200);
+            const cleanBody = await cleanRes.json() as any;
+            expect(sys1Calls).toBe(1);
+            const storedClean = JSON.parse(kv.store.get(`submission:example.com:contact:${cleanBody.submissionId}`)!);
+            expect(storedClean.metadata.isSpam).toBe(false);
+            expect(storedClean.metadata.sys1popVerdict).toBeDefined();
+            expect(storedClean.metadata.sys1popVerdict.category).toBe('legitimate_inquiry');
+
+            // 2. Explicit SYS1POP_MIN_SCORE=30 skips Sys1Pop on score-0 message
+            const skipRes = await app.request(
+                '/submit',
+                {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        formId: 'contact',
+                        siteId: 'example.com',
+                        data: { name: 'Jane', email: 'jane@example.com', message: 'Hello again!' },
+                    }),
+                },
+                {
+                    DEV_MOCK_TURNSTILE: 'true',
+                    STORAGE_ENGINE: 'kv',
+                    KV: kv as any,
+                    SYS1POP: mockSys1 as any,
+                    SYS1POP_MIN_SCORE: '30',
+                }
+            );
+            expect(skipRes.status).toBe(200);
+            expect(sys1Calls).toBe(1); // Still 1 — skipped!
+        });
+    });
 });
 
 
