@@ -187,19 +187,22 @@ export async function getSubmissions(
             params.push(siteId.trim().toLowerCase());
         }
 
+        if (spamFilter === 'spam') {
+            conditions.push(`COALESCE(json_extract(metadata, '$.spam.isSpam'), json_extract(metadata, '$.isSpam'), 0) = 1`);
+        } else if (spamFilter === 'clean') {
+            conditions.push(`COALESCE(json_extract(metadata, '$.spam.isSpam'), json_extract(metadata, '$.isSpam'), 0) != 1`);
+        }
+
         if (conditions.length > 0) {
             query += ` WHERE ` + conditions.join(' AND ');
         }
 
-        query += ` ORDER BY created_at DESC`;
-        if (!spamFilter || spamFilter === 'all') {
-            query += ` LIMIT ? OFFSET ?`;
-            params.push(limit, offset);
-        }
+        query += ` ORDER BY created_at DESC LIMIT ? OFFSET ?`;
+        params.push(limit, offset);
 
         const result = await db.prepare(query).bind(...params).all();
 
-        const allMapped: StoredSubmission[] = result.results.map((row: any) => {
+        return (result.results || []).map((row: any) => {
             const metadata = JSON.parse(row.metadata || '{}');
             return {
                 id: row.id,
@@ -210,12 +213,6 @@ export async function getSubmissions(
                 attachments: metadata.attachments || [],
             };
         });
-
-        if (!spamFilter || spamFilter === 'all') {
-            return allMapped;
-        }
-
-        return allMapped.filter(filterFn).slice(offset, offset + limit);
     } else if (kv) {
         const cleanSite = siteId ? siteId.trim().toLowerCase() : '';
         const cleanForm = formId ? formId.trim() : '';
@@ -328,4 +325,184 @@ export async function getSubmission(
     }
 
     return null;
+}
+
+/**
+ * Delete a submission by ID from D1 or KV
+ */
+export async function deleteSubmission(
+    submissionId: string,
+    siteId?: string,
+    formId?: string,
+    kv?: KVNamespace,
+    db?: D1Database,
+    logger?: Logger
+): Promise<boolean> {
+    if (db) {
+        const res = await db.prepare(`DELETE FROM submissions WHERE id = ?`).bind(submissionId).run();
+        const deleted = (res.meta?.changes ?? 0) > 0;
+        if (deleted) {
+            logger?.info('Storage', `Deleted submission ${submissionId} from D1`);
+        }
+        return deleted;
+    } else if (kv) {
+        let targetKey: string | null = null;
+        let resolvedSite = siteId ? siteId.trim().toLowerCase() : '';
+        let resolvedForm = formId ? formId.trim() : '';
+
+        if (resolvedSite && resolvedForm) {
+            targetKey = `submission:${resolvedSite}:${resolvedForm}:${submissionId}`;
+        } else {
+            const prefix = resolvedSite ? `submission:${resolvedSite}:` : 'submission:';
+            const list = await kv.list({ prefix });
+            const matched = list.keys.find((k) => k.name.endsWith(`:${submissionId}`));
+            if (matched) {
+                targetKey = matched.name;
+                const parts = matched.name.split(':');
+                resolvedSite = parts[1] || resolvedSite;
+                resolvedForm = parts[2] || resolvedForm;
+            }
+        }
+
+        if (!targetKey) return false;
+
+        await kv.delete(targetKey);
+        if (resolvedSite && resolvedForm) {
+            const indexKey = `index:${resolvedSite}:${resolvedForm}`;
+            const existingIndex = (await kv.get(indexKey, 'json')) as string[] | null;
+            if (existingIndex) {
+                const updated = existingIndex.filter((id) => id !== submissionId);
+                await kv.put(indexKey, JSON.stringify(updated));
+            }
+        }
+        logger?.info('Storage', `Deleted submission ${submissionId} from KV key: ${targetKey}`);
+        return true;
+    }
+    return false;
+}
+
+export interface SubmissionStats {
+    total: number;
+    clean: number;
+    spam: number;
+    last7Days: number;
+}
+
+/**
+ * Compute aggregate submission KPI counts for the Admin UI
+ */
+export async function getSubmissionStats(
+    kv?: KVNamespace,
+    db?: D1Database,
+    siteId?: string
+): Promise<SubmissionStats> {
+    const cutoff7d = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
+
+    if (db) {
+        const conditions: string[] = [];
+        const params: any[] = [cutoff7d];
+        if (siteId && siteId.trim()) {
+            conditions.push(`site_id = ?`);
+            params.push(siteId.trim().toLowerCase());
+        }
+        const whereClause = conditions.length > 0 ? ` WHERE ${conditions.join(' AND ')}` : '';
+        const query = `
+            SELECT
+                COUNT(*) as total,
+                COALESCE(SUM(CASE WHEN COALESCE(json_extract(metadata, '$.spam.isSpam'), json_extract(metadata, '$.isSpam'), 0) = 1 THEN 1 ELSE 0 END), 0) as spam,
+                COALESCE(SUM(CASE WHEN created_at >= ? THEN 1 ELSE 0 END), 0) as last7Days
+            FROM submissions${whereClause}
+        `;
+        const row = (await db.prepare(query).bind(...params).first()) as any;
+        const total = Number(row?.total || 0);
+        const spam = Number(row?.spam || 0);
+        const last7Days = Number(row?.last7Days || 0);
+        return {
+            total,
+            spam,
+            clean: Math.max(0, total - spam),
+            last7Days,
+        };
+    } else if (kv) {
+        const all = await getSubmissions(kv, undefined, undefined, siteId, 500, 0);
+        let spam = 0;
+        let last7Days = 0;
+        for (const sub of all) {
+            const isSpam = sub.metadata?.spam?.isSpam ?? sub.metadata?.isSpam ?? false;
+            if (isSpam) spam++;
+            if ((sub.metadata?.timestamp || '') >= cutoff7d) last7Days++;
+        }
+        return {
+            total: all.length,
+            spam,
+            clean: Math.max(0, all.length - spam),
+            last7Days,
+        };
+    }
+
+    return { total: 0, clean: 0, spam: 0, last7Days: 0 };
+}
+
+/**
+ * List distinct site IDs and form IDs for Admin UI filter dropdowns
+ */
+export async function listDistinctSitesAndForms(
+    kv?: KVNamespace,
+    db?: D1Database
+): Promise<{ sites: string[]; forms: string[] }> {
+    if (db) {
+        const [siteRes, formRes] = await Promise.all([
+            db.prepare(`SELECT DISTINCT site_id FROM submissions ORDER BY site_id ASC`).all(),
+            db.prepare(`SELECT DISTINCT form_id FROM submissions ORDER BY form_id ASC`).all(),
+        ]);
+        return {
+            sites: (siteRes.results || []).map((r: any) => String(r.site_id)).filter(Boolean),
+            forms: (formRes.results || []).map((r: any) => String(r.form_id)).filter(Boolean),
+        };
+    } else if (kv) {
+        const list = await kv.list({ prefix: 'submission:', limit: 1000 });
+        const sites = new Set<string>();
+        const forms = new Set<string>();
+        for (const key of list.keys) {
+            const parts = key.name.split(':');
+            if (parts[1]) sites.add(parts[1]);
+            if (parts[2]) forms.add(parts[2]);
+        }
+        return {
+            sites: Array.from(sites).sort(),
+            forms: Array.from(forms).sort(),
+        };
+    }
+
+    return { sites: [], forms: [] };
+}
+
+/**
+ * List distinct site IDs that have received submissions since cutoffIso (used by per-site weekly digest)
+ */
+export async function listActiveSitesSince(
+    kv: KVNamespace | undefined,
+    db: D1Database | undefined,
+    cutoffIso: string
+): Promise<string[]> {
+    if (db) {
+        const res = await db
+            .prepare(`SELECT DISTINCT site_id FROM submissions WHERE created_at >= ? ORDER BY site_id ASC`)
+            .bind(cutoffIso)
+            .all();
+        return (res.results || []).map((r: any) => String(r.site_id).toLowerCase()).filter(Boolean);
+    } else if (kv) {
+        const list = await kv.list({ prefix: 'submission:', limit: 1000 });
+        const sites = new Set<string>();
+        for (const key of list.keys) {
+            const meta = key.metadata as { siteId?: string; timestamp?: string } | undefined;
+            if (meta?.timestamp && meta.timestamp < cutoffIso) continue;
+            const parts = key.name.split(':');
+            const site = (meta?.siteId || parts[1] || '').toLowerCase();
+            if (site) sites.add(site);
+        }
+        return Array.from(sites).sort();
+    }
+
+    return [];
 }
