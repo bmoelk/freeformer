@@ -16,7 +16,7 @@ import {
 import { buildWebhookPayload, dispatchWebhook } from './webhook';
 import { adminApp } from './admin';
 import { evaluateSpam } from './spam/detector';
-import { generateAndSendSpamDigest } from './spam/digest';
+import { runPerSiteWeeklyDigests } from './spam/digest';
 import { type SpamAnalysisResult } from './spam/types';
 import { evaluateWithSys1Pop, probeSys1Pop } from './spam/sys1pop';
 
@@ -27,6 +27,7 @@ type Bindings = {
     SYS1POP?: Fetcher | string;
     SYS1POP_MODEL?: string;
     SYS1POP_API_TOKEN?: string;
+    SYS1POP_MIN_SCORE?: string;
     ENVIRONMENT?: string;
     LOG_LEVEL?: string;
     STORAGE_ENGINE?: string;
@@ -40,6 +41,7 @@ type Bindings = {
     SPAM_DETECTION_ENABLED?: string;
     SPAM_THRESHOLD?: string;
     SPAM_CATEGORIES?: string;
+    SPAM_SUSPICIOUS_TLDS?: string;
     SPAM_HONEYPOT_FIELDS?: string;
     SPAM_KEYWORDS?: string;
     SPAM_DIGEST_ENABLED?: string;
@@ -60,6 +62,7 @@ type Bindings = {
     CF_ACCESS_ENABLED?: string;
     CF_ACCESS_TEAM_DOMAIN?: string;
     CF_ACCESS_AUD?: string;
+    ADMIN_BASE_URL?: string;
     SIGNED_URL_TTL_SECONDS?: string;
     MAX_FILE_SIZE_MB?: string;
 };
@@ -97,6 +100,24 @@ export function resolveSiteEnv(
         if (envRecord[key]) return envRecord[key];
     }
     return undefined;
+}
+
+export function resolveSiteEmailConfig(
+    envRecord: Record<string, string | undefined>,
+    siteId: string,
+    protectedFields?: string[]
+): EmailConfig {
+    return {
+        provider: ((resolveSiteEnv(envRecord, 'EMAIL_PROVIDER', siteId) || 'none').toLowerCase()) as any,
+        apiKey: resolveSiteEnv(envRecord, 'EMAIL_API_KEY', siteId) || '',
+        from: resolveSiteEnv(envRecord, 'EMAIL_FROM', siteId) || '',
+        to: resolveSiteEnv(envRecord, 'EMAIL_TO', siteId) || '',
+        mailgunDomain: resolveSiteEnv(envRecord, 'MAILGUN_DOMAIN', siteId),
+        mailtrapInboxId: resolveSiteEnv(envRecord, 'MAILTRAP_INBOX_ID', siteId),
+        zohoApiUrl: resolveSiteEnv(envRecord, 'ZOHO_API_URL', siteId),
+        siteId,
+        protectedFields,
+    };
 }
 
 export function resolveSiteId(originOrReferer?: string, explicitSiteId?: string): string {
@@ -204,6 +225,7 @@ app.get('/', async (c) => {
         'WEBHOOK_SECRET',
         'PROTECTED_FIELDS',
         'CF_ACCESS',
+        'ADMIN_BASE_URL',
         'API_KEY',
         'RATE_LIMIT_ENABLED',
         'RATE_LIMIT_REQUESTS',
@@ -215,14 +237,18 @@ app.get('/', async (c) => {
         'SIGNED_URL_TTL_SECONDS',
         'SPAM_DETECTION_ENABLED',
         'SPAM_THRESHOLD',
+        'SPAM_CATEGORIES',
+        'SPAM_SUSPICIOUS_TLDS',
         'SPAM_HONEYPOT_FIELDS',
         'SPAM_KEYWORDS',
         'SPAM_DIGEST_ENABLED',
+        'SPAM_DIGEST_MODE',
         'SPAM_DIGEST_SCHEDULE',
         'SPAM_DIGEST_EMAIL_TO',
         'SYS1POP',
         'SYS1POP_MODEL',
         'SYS1POP_API_TOKEN',
+        'SYS1POP_MIN_SCORE',
     ];
 
     const envObj = (c.env || {}) as Record<string, any>;
@@ -260,7 +286,7 @@ app.get('/', async (c) => {
 
     return c.json({
         service: 'FreeFormer',
-        version: '0.4.0',
+        version: '1.1.0',
         status: 'healthy',
         environment: c.env.ENVIRONMENT || 'production',
         logLevel: logger.getLevel(),
@@ -284,6 +310,10 @@ app.get('/', async (c) => {
             spamDigestEnabled: c.env.SPAM_DIGEST_ENABLED !== 'false',
             sys1popConfigured: !!(c.env.SYS1POP || Object.keys(c.env).some(k => k === 'SYS1POP' || k.startsWith('SYS1POP_'))),
             sys1popModel: c.env.SYS1POP_MODEL || 'spam-detector-v1',
+            sys1popMinScore: (() => {
+                const parsed = parseInt(c.env.SYS1POP_MIN_SCORE ?? '0', 10);
+                return Number.isNaN(parsed) ? 0 : Math.max(0, parsed);
+            })(),
             sys1popTokenConfigured: !!(c.env.SYS1POP_API_TOKEN || Object.keys(c.env).some(k => k.startsWith('SYS1POP_API_TOKEN_'))),
             configuredKeys,
         },
@@ -553,6 +583,10 @@ app.post('/submit', async (c) => {
                 c.env.SPAM_CATEGORIES ||
                 'all';
 
+            const spamSuspiciousTldsRaw = resolveSiteEnv(envRecord, 'SPAM_SUSPICIOUS_TLDS', resolvedSiteId) ||
+                c.env.SPAM_SUSPICIOUS_TLDS ||
+                'default,dropship';
+
             const honeypotFieldsRaw = resolveSiteEnv(envRecord, 'SPAM_HONEYPOT_FIELDS', resolvedSiteId) ||
                 c.env.SPAM_HONEYPOT_FIELDS || '';
             const customHoneypots = honeypotFieldsRaw
@@ -568,6 +602,7 @@ app.post('/submit', async (c) => {
             spamAnalysis = evaluateSpam(data, {
                 threshold: spamThreshold,
                 categories: spamCategoriesRaw,
+                suspiciousTlds: spamSuspiciousTldsRaw,
                 honeypotFields: customHoneypots,
                 customKeywords,
                 clientIp: clientIP,
@@ -616,26 +651,7 @@ app.post('/submit', async (c) => {
         }
 
         // Dynamic Per-Site Email & Webhook Resolution (supports domains, prefixes, and global fallbacks):
-        const resolvedEmailTo = resolveSiteEnv(envRecord, 'EMAIL_TO', resolvedSiteId) || '';
-        const resolvedEmailFrom = resolveSiteEnv(envRecord, 'EMAIL_FROM', resolvedSiteId) || '';
-        const resolvedEmailProvider = (resolveSiteEnv(envRecord, 'EMAIL_PROVIDER', resolvedSiteId) || 'none').toLowerCase() as any;
-        const resolvedEmailApiKey = resolveSiteEnv(envRecord, 'EMAIL_API_KEY', resolvedSiteId) || '';
-        const resolvedMailgunDomain = resolveSiteEnv(envRecord, 'MAILGUN_DOMAIN', resolvedSiteId);
-        const resolvedMailtrapInboxId = resolveSiteEnv(envRecord, 'MAILTRAP_INBOX_ID', resolvedSiteId);
-        const resolvedZohoApiUrl = resolveSiteEnv(envRecord, 'ZOHO_API_URL', resolvedSiteId);
-
-        // Configure outbound email
-        const emailConfig: EmailConfig = {
-            provider: resolvedEmailProvider,
-            apiKey: resolvedEmailApiKey,
-            from: resolvedEmailFrom,
-            to: resolvedEmailTo,
-            mailgunDomain: resolvedMailgunDomain,
-            mailtrapInboxId: resolvedMailtrapInboxId,
-            zohoApiUrl: resolvedZohoApiUrl,
-            siteId: resolvedSiteId,
-            protectedFields: resolvedProtectedFields,
-        };
+        const emailConfig: EmailConfig = resolveSiteEmailConfig(envRecord, resolvedSiteId, resolvedProtectedFields);
 
         const webhookUrl = resolveSiteEnv(envRecord, 'WEBHOOK_URL', resolvedSiteId);
         const webhookSecret = resolveSiteEnv(envRecord, 'WEBHOOK_SECRET', resolvedSiteId) || c.env.API_KEY || '';
@@ -648,29 +664,40 @@ app.post('/submit', async (c) => {
             let currentSpamAnalysis = spamAnalysis;
             const spamThreshold = spamAnalysis?.threshold || 60;
 
-            // Optional Progressive Enhancement: If Sys1Pop is configured, evaluate ambiguous submissions in background
+            // Optional Progressive Enhancement: If Sys1Pop is configured, evaluate non-spam submissions in background
             const sys1Target = resolveSiteEnv(envRecord, 'SYS1POP', resolvedSiteId) || c.env.SYS1POP;
-            if (sys1Target && !currentIsSpam && currentSpamAnalysis && currentSpamAnalysis.score >= 30) {
+            const sys1MinScoreRaw = resolveSiteEnv(envRecord, 'SYS1POP_MIN_SCORE', resolvedSiteId) ?? c.env.SYS1POP_MIN_SCORE ?? '0';
+            const parsedSys1MinScore = parseInt(sys1MinScoreRaw, 10);
+            const sys1MinScore = Number.isNaN(parsedSys1MinScore) ? 0 : Math.max(0, parsedSys1MinScore);
+
+            if (sys1Target && !currentIsSpam && currentSpamAnalysis && currentSpamAnalysis.score >= sys1MinScore) {
                 try {
                     const sys1Model = resolveSiteEnv(envRecord, 'SYS1POP_MODEL', resolvedSiteId) || 'spam-detector-v1';
                     const sys1Token = resolveSiteEnv(envRecord, 'SYS1POP_API_TOKEN', resolvedSiteId);
                     const sys1Verdict = await evaluateWithSys1Pop(sys1Target, data, resolvedSiteId, sys1Model, sys1Token);
-                    if (sys1Verdict?.isSpam) {
-                        currentIsSpam = true;
-                        currentSpamAnalysis.isSpam = true;
-                        currentSpamAnalysis.score = Math.max(currentSpamAnalysis.score, spamThreshold);
-                        currentSpamAnalysis.reasons.push(
-                            `SYS1POP_NEURAL_SPAM: Classified as "${sys1Verdict.category}" with risk score ${sys1Verdict.riskScore}`
-                        );
+                    if (sys1Verdict) {
+                        if (sys1Verdict.isSpam) {
+                            currentIsSpam = true;
+                            currentSpamAnalysis.isSpam = true;
+                            currentSpamAnalysis.score = Math.max(currentSpamAnalysis.score, spamThreshold);
+                            currentSpamAnalysis.reasons.push(
+                                `SYS1POP_NEURAL_SPAM: Classified as "${sys1Verdict.category}" with risk score ${sys1Verdict.riskScore}`
+                            );
+                        } else {
+                            logger.debug(
+                                'Sys1Pop',
+                                `CLEAN | Site: "${resolvedSiteId}" | Category: "${sys1Verdict.category}" | Confidence: ${sys1Verdict.confidence.toFixed(2)} | Risk: ${sys1Verdict.riskScore.toFixed(2)}`
+                            );
+                        }
 
-                        // Update stored submission metadata asynchronously
+                        // Persist Sys1Pop verdict on stored submission metadata for auditability
                         await updateSubmissionMetadata(
                             submissionId,
                             resolvedSiteId,
                             formId,
                             (prev) => ({
                                 ...prev,
-                                isSpam: true,
+                                isSpam: currentIsSpam,
                                 spamScore: currentSpamAnalysis?.score,
                                 spam: currentSpamAnalysis,
                                 sys1popVerdict: sys1Verdict,
@@ -1206,26 +1233,28 @@ export default {
             return;
         }
 
-        const emailConfig: EmailConfig = {
-            provider: ((env.EMAIL_PROVIDER || 'none').toLowerCase()) as any,
-            apiKey: env.EMAIL_API_KEY || '',
-            from: env.EMAIL_FROM || '',
-            to: env.SPAM_DIGEST_EMAIL_TO || env.EMAIL_TO || '',
-            mailgunDomain: env.MAILGUN_DOMAIN,
-            mailtrapInboxId: env.MAILTRAP_INBOX_ID,
-            zohoApiUrl: env.ZOHO_API_URL,
+        const envRecord = env as Record<string, string | undefined>;
+        const storageEngine = (env.STORAGE_ENGINE || (env.DB ? 'd1' : env.KV ? 'kv' : 'none')).toLowerCase();
+        const storage = {
+            kv: storageEngine === 'kv' ? env.KV : undefined,
+            db: storageEngine === 'd1' ? env.DB : undefined,
         };
 
-        const result = await generateAndSendSpamDigest(
-            { kv: env.KV, db: env.DB },
-            emailConfig,
-            { days: 7, mode: (env.SPAM_DIGEST_MODE as any) || 'comprehensive' },
+        const summary = await runPerSiteWeeklyDigests(
+            storage,
+            envRecord,
+            resolveSiteEnv,
+            {
+                days: 7,
+                mode: (env.SPAM_DIGEST_MODE as any) || 'comprehensive',
+                adminBaseUrl: env.ADMIN_BASE_URL,
+            },
             logger
         );
 
         logger.info(
             'Cron',
-            `Spam digest execution completed: sent=${result.sent}, count=${result.count}, reason=${result.reason || 'ok'}`
+            `Per-site weekly digest completed: sitesProcessed=${summary.sitesProcessed}, sentCount=${summary.sentCount}`
         );
     },
 };

@@ -1,7 +1,7 @@
 import { type Logger } from '../logger';
 import { type EmailConfig, sendRawEmail } from '../email';
 import { generateDigestHTML, generateDigestTEXT } from '../templates';
-import { type StoredSubmission, getSubmissions } from '../storage';
+import { type StoredSubmission, getSubmissions, listActiveSitesSince } from '../storage';
 import {
   type SpamDigestData,
   type SpamDigestItem,
@@ -257,10 +257,11 @@ export async function generateAndSendSpamDigest(
     };
   }
 
+  const siteLabel = options.siteId ? ` — ${options.siteId}` : '';
   const subject =
     mode === 'spam_only'
-      ? `🛡️ FreeFormer Weekly Spam Digest (${spamList.length} quarantined)`
-      : `🛡️ FreeFormer Weekly Digest (${cleanList.length} inquiries, ${spamList.length} quarantined)`;
+      ? `🛡️ FreeFormer Weekly Spam Digest${siteLabel} (${spamList.length} quarantined)`
+      : `🛡️ FreeFormer Weekly Digest${siteLabel} (${cleanList.length} inquiries, ${spamList.length} quarantined)`;
 
   const html = generateDigestHTML(digestData);
   const text = generateDigestTEXT(digestData);
@@ -289,5 +290,95 @@ export async function generateAndSendSpamDigest(
     sent: true,
     count: total,
     digestData,
+  };
+}
+
+export interface PerSiteDigestSummary {
+  sitesProcessed: number;
+  sentCount: number;
+  results: Record<string, DigestResult>;
+}
+
+export type SiteEnvResolver = (
+  envRecord: Record<string, string | undefined>,
+  prefix: string,
+  siteId: string
+) => string | undefined;
+
+/**
+ * Discovers active sites in the lookback window and sends one weekly digest per site
+ * using each site's configured email delivery provider and credentials.
+ */
+export async function runPerSiteWeeklyDigests(
+  storage: { kv?: KVNamespace; db?: D1Database },
+  envRecord: Record<string, string | undefined>,
+  resolveSiteEnvFn: SiteEnvResolver,
+  options: DigestOptions & { adminBaseUrl?: string } = {},
+  logger?: Logger
+): Promise<PerSiteDigestSummary> {
+  const days = options.days || 7;
+  const cutoffIso = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
+
+  const targetSites = options.siteId
+    ? [options.siteId.trim().toLowerCase()]
+    : await listActiveSitesSince(storage.kv, storage.db, cutoffIso);
+
+  const results: Record<string, DigestResult> = {};
+  let sentCount = 0;
+
+  for (const siteId of targetSites) {
+    if (resolveSiteEnvFn(envRecord, 'SPAM_DIGEST_ENABLED', siteId) === 'false') {
+      logger?.info('Digest', `Skipping site "${siteId}": SPAM_DIGEST_ENABLED is false`);
+      results[siteId] = { sent: false, reason: 'disabled', count: 0 };
+      continue;
+    }
+
+    const mode = (
+      options.mode ||
+      resolveSiteEnvFn(envRecord, 'SPAM_DIGEST_MODE', siteId) ||
+      'comprehensive'
+    ) as 'comprehensive' | 'spam_only';
+
+    const emailConfig: EmailConfig = {
+      provider: ((resolveSiteEnvFn(envRecord, 'EMAIL_PROVIDER', siteId) || 'none').toLowerCase()) as any,
+      apiKey: resolveSiteEnvFn(envRecord, 'EMAIL_API_KEY', siteId) || '',
+      from: resolveSiteEnvFn(envRecord, 'EMAIL_FROM', siteId) || '',
+      to:
+        resolveSiteEnvFn(envRecord, 'SPAM_DIGEST_EMAIL_TO', siteId) ||
+        resolveSiteEnvFn(envRecord, 'EMAIL_TO', siteId) ||
+        '',
+      mailgunDomain: resolveSiteEnvFn(envRecord, 'MAILGUN_DOMAIN', siteId),
+      mailtrapInboxId: resolveSiteEnvFn(envRecord, 'MAILTRAP_INBOX_ID', siteId),
+      zohoApiUrl: resolveSiteEnvFn(envRecord, 'ZOHO_API_URL', siteId),
+      siteId,
+    };
+
+    const adminUrl =
+      options.adminUrl ||
+      (options.adminBaseUrl
+        ? `${options.adminBaseUrl.replace(/\/$/, '')}/admin?siteId=${encodeURIComponent(siteId)}&filter=spam`
+        : undefined);
+
+    const siteResult = await generateAndSendSpamDigest(
+      storage,
+      emailConfig,
+      {
+        days,
+        siteId,
+        mode,
+        adminUrl,
+        dryRun: options.dryRun,
+      },
+      logger
+    );
+
+    results[siteId] = siteResult;
+    if (siteResult.sent) sentCount++;
+  }
+
+  return {
+    sitesProcessed: targetSites.length,
+    sentCount,
+    results,
   };
 }

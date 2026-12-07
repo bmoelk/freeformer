@@ -1,8 +1,9 @@
 import { describe, it, expect, vi } from 'vitest';
 import { evaluateSpam, SPAM_ENGINE_VERSION } from './spam/detector';
 import { ALL_SPAM_CATEGORIES, normalizeSpamCategories } from './spam/keywords';
-import { isDisposableEmail, hasSuspiciousTld } from './spam/disposable-domains';
-import { generateAndSendSpamDigest } from './spam/digest';
+import { isDisposableEmail, hasSuspiciousTld, resolveSuspiciousTlds } from './spam/disposable-domains';
+import { generateAndSendSpamDigest, runPerSiteWeeklyDigests } from './spam/digest';
+import { resolveSiteEnv } from './index';
 import { generateDigestHTML, generateDigestTEXT } from './templates';
 import { type SpamDigestData } from './spam/types';
 
@@ -129,12 +130,46 @@ describe('FreeFormer Spam Detection Engine', () => {
       expect(isDisposableEmail('contact@splitphase.io')).toBe(false);
     });
 
-    it('identifies high-abuse TLDs', () => {
+    it('identifies high-abuse TLDs and supports composable TLD groups', () => {
       expect(hasSuspiciousTld('spammer@domain.xyz')).toBe(true);
       expect(hasSuspiciousTld('bot@phishing.ru')).toBe(true);
       expect(hasSuspiciousTld('https://cheap-deals.click')).toBe(true);
+      expect(hasSuspiciousTld('https://tanthroughswim.store')).toBe(true);
       expect(hasSuspiciousTld('user@gmail.com')).toBe(false);
       expect(hasSuspiciousTld('brian@splitphase.io')).toBe(false);
+
+      // Composable groups: default-only excludes dropship TLDs
+      const defaultOnly = resolveSuspiciousTlds('default');
+      expect(hasSuspiciousTld('https://tanthroughswim.store', defaultOnly)).toBe(false);
+      expect(hasSuspiciousTld('https://spam.xyz', defaultOnly)).toBe(true);
+
+      // Exclusions: all,-shop allows .shop while still flagging .store
+      const noShop = resolveSuspiciousTlds('all,-shop');
+      expect(hasSuspiciousTld('https://mybrand.shop', noShop)).toBe(false);
+      expect(hasSuspiciousTld('https://tanthroughswim.store', noShop)).toBe(true);
+
+      // Explicit none disables TLD checks
+      const disabled = resolveSuspiciousTlds('none');
+      expect(hasSuspiciousTld('https://spam.xyz', disabled)).toBe(false);
+    });
+
+    it('scores conversational dropship/affiliate promo spam with link, .store TLD, and promo pattern', () => {
+      const data = {
+        name: 'Summer Fan',
+        email: 'promo@gmail.com',
+        message: "Hey :) Hope you're doing well! I just discovered these tan through bikinis that have thousands of tiny pores that let sunlight in so you can get a gorgeous tan with much softer tan lines! Perfect if you've got a spring break trip planned, so have a look over here: https://tanthroughswim.store Have a wonderful one!",
+      };
+
+      const result = evaluateSpam(data);
+      expect(result.metrics.linkCount).toBe(1);
+      expect(result.metrics.suspiciousTld).toBe(true);
+      expect(result.metrics.categoryMatches).toContain('promo');
+      expect(result.score).toBe(45); // +10 link, +15 .store TLD, +20 promo pattern
+
+      // Site opting out of dropship TLDs drops the +15 TLD penalty
+      const noDropshipResult = evaluateSpam(data, { suspiciousTlds: 'default' });
+      expect(noDropshipResult.metrics.suspiciousTld).toBe(false);
+      expect(noDropshipResult.score).toBe(30);
     });
 
     it('adds score penalties for burner emails and suspicious TLDs', () => {
@@ -523,6 +558,95 @@ describe('FreeFormer Spam Detection Engine', () => {
       expect(result.digestData!.questionableSpamItems![0].score).toBe(65);
       expect(result.digestData!.questionableSpamItems![1].score).toBe(70);
       expect(result.digestData?.highConfidenceSpamCount).toBe(1);
+    });
+  });
+
+  describe('Per-Site Weekly Digest Orchestration (runPerSiteWeeklyDigests)', () => {
+    it('discovers active sites and sends one digest per site using each site email config', async () => {
+      const rows = [
+        {
+          id: 'sub-be-1',
+          form_id: 'contact',
+          site_id: 'brainendeavor.com',
+          data: JSON.stringify({ name: 'Alice', email: 'alice@example.com', message: 'Hello BE' }),
+          metadata: JSON.stringify({ timestamp: new Date().toISOString(), isSpam: false, spam: { isSpam: false, score: 5 } }),
+          created_at: new Date().toISOString(),
+        },
+        {
+          id: 'sub-dr-1',
+          form_id: 'contact',
+          site_id: 'dailyreprieve.com',
+          data: JSON.stringify({ name: 'Bot', email: 'bot@spam.xyz', message: 'Buy crypto SEO backlinks now' }),
+          metadata: JSON.stringify({ timestamp: new Date().toISOString(), isSpam: true, spam: { isSpam: true, score: 75, reasons: ['CRYPTO'] } }),
+          created_at: new Date().toISOString(),
+        },
+      ];
+
+      const mockDb = {
+        prepare: (sql: string) => ({
+          bind: (...params: any[]) => ({
+            all: async () => {
+              if (sql.includes('SELECT DISTINCT site_id')) {
+                return { results: [{ site_id: 'brainendeavor.com' }, { site_id: 'dailyreprieve.com' }] };
+              }
+              const siteFilter = params[1];
+              return { results: rows.filter((r) => !siteFilter || r.site_id === siteFilter) };
+            },
+          }),
+        }),
+      };
+
+      const envRecord: Record<string, string | undefined> = {
+        EMAIL_PROVIDER: 'none',
+        EMAIL_PROVIDER_BRAINENDEAVOR: 'console',
+        EMAIL_FROM_BRAINENDEAVOR: 'contact@brainendeavor.com',
+        EMAIL_TO_BRAINENDEAVOR: 'brian@brainendeavor.com',
+        EMAIL_PROVIDER_DAILYREPRIEVE: 'console',
+        EMAIL_FROM_DAILYREPRIEVE: 'contact@dailyreprieve.com',
+        EMAIL_TO_DAILYREPRIEVE: 'trusted-servants@dailyreprieve.com',
+      };
+
+      const summary = await runPerSiteWeeklyDigests(
+        { db: mockDb as any },
+        envRecord,
+        resolveSiteEnv,
+        { days: 7, mode: 'comprehensive', adminBaseUrl: 'https://forms.brainendeavor.com' }
+      );
+
+      expect(summary.sitesProcessed).toBe(2);
+      expect(summary.sentCount).toBe(2);
+      expect(summary.results['brainendeavor.com'].sent).toBe(true);
+      expect(summary.results['brainendeavor.com'].digestData?.cleanSubmissions).toBe(1);
+      expect(summary.results['brainendeavor.com'].digestData?.adminUrl).toContain('siteId=brainendeavor.com');
+      expect(summary.results['dailyreprieve.com'].sent).toBe(true);
+      expect(summary.results['dailyreprieve.com'].digestData?.spamSubmissions).toBe(1);
+    });
+
+    it('skips sites with SPAM_DIGEST_ENABLED_<SITE>=false', async () => {
+      const mockDb = {
+        prepare: () => ({
+          bind: () => ({
+            all: async () => ({ results: [{ site_id: 'muted.com' }] }),
+          }),
+        }),
+      };
+
+      const envRecord: Record<string, string | undefined> = {
+        SPAM_DIGEST_ENABLED_MUTED: 'false',
+        EMAIL_PROVIDER_MUTED: 'console',
+        EMAIL_TO_MUTED: 'owner@muted.com',
+      };
+
+      const summary = await runPerSiteWeeklyDigests(
+        { db: mockDb as any },
+        envRecord,
+        resolveSiteEnv,
+        { days: 7 }
+      );
+
+      expect(summary.sitesProcessed).toBe(1);
+      expect(summary.sentCount).toBe(0);
+      expect(summary.results['muted.com'].reason).toBe('disabled');
     });
   });
 });
