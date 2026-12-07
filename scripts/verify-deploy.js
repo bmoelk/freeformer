@@ -126,6 +126,8 @@ function getLocalConfig() {
     for (const match of serviceMatches) {
       localKeys.add(match[1]);
     }
+
+    localKeyValues.__HAS_CRON_TRIGGER__ = /\[\s*triggers\s*\][\s\S]*?crons\s*=\s*\[/.test(content) ? 'true' : 'false';
   }
 
   return {
@@ -229,8 +231,10 @@ async function verifyDeployment() {
       console.log(`  • Turnstile Secret: ✅ Configured (TURNSTILE_SECRET_KEY)`);
     }
 
-    // 4. Rate Limiting Check
+    // 4. Rate Limiting & Zero Trust Admin Check
     console.log(`  • Rate Limiting:    ${config.rateLimitEnabled ? '✅ Enabled' : 'ℹ️  Disabled'}`);
+    console.log(`  • Zero-Trust Admin: ${config.zeroTrustConfigured ? '✅ Configured' : 'ℹ️  Not Configured (API_KEY / dev only)'}`);
+    console.log(`  • Weekly Digest:    ${config.spamDigestEnabled ? '✅ Enabled' : 'ℹ️  Disabled'}`);
 
     // 5. Sys1Pop Neural Edge AI Triage Check
     if (!config.sys1popConfigured) {
@@ -258,6 +262,10 @@ async function verifyDeployment() {
     // 6. Multi-Tenant Per-Site Consistency Check
     const local = getLocalConfig();
     const remoteKeySet = new Set(config.configuredKeys || []);
+
+    if (config.spamDigestEnabled && local.values.__HAS_CRON_TRIGGER__ === 'false') {
+      warnings.push(`Weekly digest is enabled, but [triggers] crons = ["0 9 * * 1"] is missing from wrangler.overrides.toml! Scheduled digests will not fire.`);
+    }
 
     // Detect all referenced site IDs from local config (e.g. BRAINENDEAVOR, SPLITPHASE)
     const siteIds = new Set();

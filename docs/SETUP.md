@@ -194,16 +194,21 @@ All configuration parameters and secrets supported by FreeFormer are summarized 
 | `SPAM_THRESHOLD` | Var | Optional | `60` | Spam score threshold (0-100). Submissions at or above this score are quarantined and instant email notifications are suppressed. |
 | `SPAM_HONEYPOT_FIELDS` | Var | Optional | `_hp,website,company_url` | Comma-separated list of form field names treated as honeypot traps for bots. |
 | `SPAM_KEYWORDS` | Var | Optional | - | Optional comma-separated list of custom site-specific spam keywords to flag. |
-| `SPAM_CATEGORIES` | Var | Optional | `all` | Comma-separated list of spam pattern categories to evaluate (seo, crypto, phishing, pharma_adult, shortener, markup, or all). |
+| `SPAM_CATEGORIES` | Var | Optional | `all` | Comma-separated list of spam pattern categories to evaluate (seo, crypto, phishing, pharma_adult, shortener, markup, promo, or all). |
 | `SPAM_CATEGORIES_${SITE_ID}` | Var | Optional | - | Per-site spam pattern categories override (e.g. SPAM_CATEGORIES_SPLITPHASE_IO). |
+| `SPAM_SUSPICIOUS_TLDS` | Var | Optional | `default,dropship` | Composable comma-separated suspicious TLD groups (default, dropship, all, none), individual TLDs, or exclusions (e.g. all,-shop). |
+| `SPAM_SUSPICIOUS_TLDS_${SITE_ID}` | Var | Optional | - | Per-site suspicious TLD configuration override (e.g. SPAM_SUSPICIOUS_TLDS_SPLITPHASE_IO). |
 | `SPAM_DIGEST_ENABLED` | Var | Optional | `true` | Enable weekly email summaries of quarantined spam submissions (true / false). |
 | `SPAM_DIGEST_MODE` | Var | Optional | `comprehensive` | Weekly digest content mode: 'comprehensive' (full activity report, follow-up/reminder legit inquiries, borderline spam spotlight) or 'spam_only' (zero-noise quarantined spam summary only). |
-| `SPAM_DIGEST_EMAIL_TO` | Var/Secret | Optional | - | Recipient email address for periodic spam digests (falls back to EMAIL_TO if omitted). |
+| `SPAM_DIGEST_EMAIL_TO` | Var/Secret | Optional | - | Recipient email address for periodic spam digests (supports per-site overrides like SPAM_DIGEST_EMAIL_TO_${SITE_ID}; falls back to EMAIL_TO). |
+| `ADMIN_BASE_URL` | Var | Optional | - | Public base URL for the FreeFormer Worker (e.g. https://forms.example.com) used to render clickable Admin UI links inside scheduled weekly digest emails. |
 | `SYS1POP` | Binding/Var | Optional | - | Optional Cloudflare Service Binding (or HTTP endpoint URL) to the Sys1Pop edge decision engine for neural spam triage. |
 | `SYS1POP_MODEL` | Var | Optional | `spam-detector-v1` | Model ID to evaluate via Sys1Pop neural edge decision engine (defaults to 'spam-detector-v1'). |
 | `SYS1POP_MODEL_${SITE_ID}` | Var | Optional | - | Per-site Sys1Pop neural triage model override (e.g. SYS1POP_MODEL_SPLITPHASE_IO). |
 | `SYS1POP_API_TOKEN` | Secret | Optional | - | Optional Bearer API token for authenticating calls to the Sys1Pop edge decision service binding or endpoint. |
 | `SYS1POP_API_TOKEN_${SITE_ID}` | Secret | Optional | - | Per-site Sys1Pop Bearer API token override (e.g. SYS1POP_API_TOKEN_SPLITPHASE_IO). |
+| `SYS1POP_MIN_SCORE` | Var | Optional | `0` | Minimum heuristic spam score (0-100) required before invoking Sys1Pop neural evaluation in the background (defaults to 0 = evaluate all non-spam submissions). |
+| `SYS1POP_MIN_SCORE_${SITE_ID}` | Var | Optional | - | Per-site minimum heuristic spam score override for Sys1Pop evaluation (e.g. SYS1POP_MIN_SCORE_SPLITPHASE_IO). |
 | `STORAGE_ENGINE` | Var | Yes | `kv` | Primary storage engine for form submissions (kv, d1, none). |
 | `EMAIL_PROVIDER` | Var | Optional | `none` | Outbound email provider (none, console, mailtrap, resend, sendgrid, mailgun, zoho). |
 | `EMAIL_FROM` | Var/Secret | Required (Required when EMAIL_PROVIDER is not 'none' or 'console') | - | Outbound 'From' email address (e.g. contact@yourdomain.com). |

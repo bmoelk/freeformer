@@ -1,6 +1,6 @@
 {
     "name": "freeformer",
-    "version": "0.4.0",
+    "version": "1.1.0",
     "description": "A Cloudflare Worker for storing form submissions with Turnstile spam protection",
     "main": "src/index.ts",
     "scripts": {
@@ -15,7 +15,8 @@
         "sync-docs": "node scripts/sync-docs.js",
         "check-docs": "node scripts/sync-docs.js --check",
         "scan-secrets": "bash scripts/scan-secrets.sh",
-        "pre-commit": "bash scripts/scan-secrets.sh"
+        "pre-commit": "bash scripts/scan-secrets.sh",
+        "migrate:kv-to-d1": "node scripts/migrate-kv-to-d1.js"
     },
     "keywords": [
         "cloudflare",
